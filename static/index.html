@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wired Interface Tester</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">⚡</span>
+    <div>
+      <h1>Wired Interface Tester</h1>
+      <small>Raspberry Pi · IPC v1 · offline</small>
+    </div>
+  </div>
+  <div class="conn">
+    <span id="ws-dot" class="dot dot-off"></span><span id="ws-label">WS: нет соединения</span>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ============ Конфигурация ============ -->
+  <section class="panel" id="config-panel">
+    <h2>Конфигурация</h2>
+
+    <label class="field">
+      <span>Интерфейс (плагин)</span>
+      <select id="plugin-select"><option>загрузка…</option></select>
+    </label>
+
+    <div id="caps-warning" class="warning hidden"></div>
+    <div id="plugin-desc" class="muted small"></div>
+
+    <fieldset class="group">
+      <legend>Параметры драйвера <small>(по JSON Schema)</small></legend>
+      <div id="driver-form"><p class="muted">Выберите плагин.</p></div>
+    </fieldset>
+
+    <fieldset class="group">
+      <legend>Параметры теста</legend>
+      <div class="grid2">
+        <label class="field">
+          <span>Режим</span>
+          <select id="t-mode">
+            <option value="loopback">Loopback (контакт TX→RX)</option>
+            <option value="echo">Echo (строгий ping-pong)</option>
+            <option value="stream">Stream (односторонний поток)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Паттерн</span>
+          <select id="t-pattern">
+            <option value="prbs">PRBS</option>
+            <option value="aa55">0xAA55</option>
+            <option value="zeros">Zeroes</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Размер пакета, байт</span>
+          <input id="t-size" type="number" min="1" max="65535" value="64">
+        </label>
+        <label class="field">
+          <span>Таймаут ответа, мс</span>
+          <input id="t-timeout" type="number" min="1" value="1000">
+        </label>
+        <label class="field">
+          <span>Кол-во пакетов (0 = без лимита)</span>
+          <input id="t-count" type="number" min="0" value="1000">
+        </label>
+        <label class="field">
+          <span>Длительность, с (0 = по кол-ву)</span>
+          <input id="t-duration" type="number" min="0" step="0.1" value="0">
+        </label>
+      </div>
+      <div id="baud-row" class="field hidden">
+        <span>Скорость (baud)</span>
+        <div class="baud-line">
+          <select id="t-baud-preset"></select>
+          <input id="t-baud-custom" type="number" min="1200" placeholder="своё значение">
+        </div>
+      </div>
+      <div id="port-row" class="field hidden">
+        <span>Порт</span>
+        <select id="t-port"><option>(авто)</option></select>
+      </div>
+    </fieldset>
+
+    <div class="btnrow">
+      <button id="btn-start" class="btn primary">▶ Старт</button>
+      <button id="btn-stop" class="btn warn" disabled>■ Стоп</button>
+      <button id="btn-reset" class="btn">⟲ Сброс</button>
+    </div>
+    <div id="api-error" class="error hidden"></div>
+  </section>
+
+  <!-- ============ Мониторинг ============ -->
+  <section class="panel" id="monitor-panel">
+    <div class="mon-head">
+      <h2>Мониторинг</h2>
+      <span id="verdict-badge" class="badge badge-idle">IDLE</span>
+    </div>
+
+    <div class="progress-wrap">
+      <div id="progress-bar" class="progress-bar" style="width:0%"></div>
+      <span id="progress-label" class="progress-label">—</span>
+    </div>
+
+    <div class="cards" id="metric-cards">
+      <div class="card"><b id="m-tx">0</b><span>TX packets</span></div>
+      <div class="card"><b id="m-rx">0</b><span>RX packets</span></div>
+      <div class="card"><b id="m-loss">0.00 %</b><span>Loss</span></div>
+      <div class="card"><b id="m-crc">0</b><span>CRC errors</span></div>
+      <div class="card"><b id="m-mm">0</b><span>Payload mismatch</span></div>
+      <div class="card"><b id="m-to">0</b><span>Timeouts</span></div>
+      <div class="card"><b id="m-rtt-min">—</b><span>RTT min, мс</span></div>
+      <div class="card"><b id="m-rtt-avg">—</b><span>RTT avg, мс</span></div>
+      <div class="card"><b id="m-rtt-max">—</b><span>RTT max, мс</span></div>
+      <div class="card"><b id="m-jitter">—</b><span>Jitter, мс</span></div>
+      <div class="card"><b id="m-goodput">—</b><span>Goodput RX, бит/с</span></div>
+      <div class="card" id="util-card"><b id="m-util">—</b><span>Utilization</span></div>
+    </div>
+
+    <fieldset class="group">
+      <legend>RTT live (canvas)</legend>
+      <canvas id="rtt-chart" width="720" height="180"></canvas>
+    </fieldset>
+
+    <fieldset class="group">
+      <legend>Ошибки (первые ≤ 50)</legend>
+      <table id="err-table" class="errors">
+        <thead><tr><th>#</th><th>kind</th><th>seq</th><th>offset</th><th>expected (hex)</th><th>actual (hex)</th><th>detail</th></tr></thead>
+        <tbody><tr class="empty"><td colspan="7">нет данных</td></tr></tbody>
+      </table>
+    </fieldset>
+
+    <div class="btnrow">
+      <a id="dl-json" class="btn" href="#" download>⬇ Отчёт JSON</a>
+      <a id="dl-csv" class="btn" href="#" download>⬇ Отчёт CSV</a>
+      <span id="run-info" class="muted small"></span>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <span id="engine-info">engine: —</span>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

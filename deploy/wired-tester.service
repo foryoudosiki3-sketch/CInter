@@ -1,0 +1,49 @@
+# /etc/systemd/system/wired-tester.service
+# Установка на Raspberry Pi 4B (Debian 13):
+#   sudo cp deploy/wired-tester.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now wired-tester
+# Логи: journalctl -u wired-tester -f
+
+[Unit]
+Description=Wired Interface Tester (FastAPI + spawn-engine)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=wired
+Group=wired
+WorkingDirectory=/opt/wired-tester
+Environment=PYTHONUNBUFFERED=1
+Environment=WIRED_REPORTS_DIR=/var/lib/wired-tester/reports
+Environment=PYTHONPATH=/opt/wired-tester
+
+ExecStart=/opt/wired-tester/.venv/bin/uvicorn api.main:app \
+    --host 0.0.0.0 --port 8000 --workers 1
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGINT
+KillMode=mixed
+
+# Права на железо/сокеты без root (ТЗ, п.2.1: UART/CAN/Ethernet).
+# supplemental_groups — группы dialout/can/netdev из образов Debian.
+SupplementaryGroups=dialout can netdev gpio
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+
+StateDirectory=wired-tester
+CacheDirectory=wired-tester
+LogsDirectory=wired-tester
+
+# Hardening (spawn-потомки наследуют ограничения, поэтому без PrivateDevices)
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
