@@ -1,0 +1,17 @@
+wired-tester/
+├── api/
+│   ├── routes.py               # HTTP/WS эндпоинты (только маршрутизация)
+│   └── controller.py           # [Controller] Обработка команд UI
+├── domain/
+│   ├── engine.py               # [High Cohesion] Оркестрация режимов (Loopback, Echo, Stream)
+│   ├── framer.py               # [Pure Fabrication] Упаковка/распаковка кадров, расчет CRC
+│   ├── generator.py            # [Information Expert] Генерация паттернов (0xAA/0x55, PRBS)
+│   └── metrics.py              # [Information Expert] Расчет RTT, Jitter, Goodput, лог ошибок
+├── infrastructure/
+│   ├── plugin_manager.py       # [Creator] Поиск, валидация и создание плагинов
+│   ├── broadcaster.py          # [Indirection] Асинхронная буферизация телеметрии для WS
+│   └── exporter.py             # [High Cohesion] Экспорт отчетов в JSON / CSV
+└── plugins/
+    ├── base.py                 # [Polymorphism / Protected Variations] Абстрактный контракт
+    ├── mock_driver.py          # Тестовый драйвер
+    └── uart_driver.py          # Реализация для UART / RS-485
