@@ -179,8 +179,8 @@ def create_router(controller: EngineController, manager: PluginManager) -> APIRo
                     # клиентские сообщения — keepalive/ping, содержательной нагрузки нет
                     recv_task = asyncio.create_task(ws.receive())
                 if send_task in done:
-                    event = send_task.result()
-                    await ws.send_json(to_dict(event.payload) | {"type": event.kind, "run_id": event.run_id})
+                    payload = send_task.result()  # уже JSON-safe dict от broadcaster (to_dict)
+                    await ws.send_json(payload)
                     send_task = asyncio.create_task(sub.get())
         except WebSocketDisconnect:
             pass

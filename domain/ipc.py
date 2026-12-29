@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from enum import StrEnum
 from multiprocessing import Queue
 from typing import Any, ClassVar, Final, TypeAlias
+from collections.abc import Mapping
 
 from domain.metrics import MetricsSnapshot
 
