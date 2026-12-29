@@ -9,6 +9,7 @@ const state = {
   ws: null,
   running: false,
   lastRunId: null,
+  lastVerdict: null,    // PASS | FAIL | STOPPED (из evt.finished)
   rttSeries: [],        // [{avg_ms}] для canvas
 };
 
@@ -265,12 +266,18 @@ function handleEvent(msg) {
     case "evt.ready":
       $("engine-info").textContent = `engine pid=${msg.pid} python=${msg.python} plugins=${(msg.plugins || []).join(", ")}`;
       break;
-    case "evt.state":
-      if (msg.state === "running") { setRunning(true); setBadge("RUNNING", "running"); }
-      else if (msg.state === "preparing") setBadge("PREPARING", "running");
-      else if (msg.state === "stopping") setBadge("STOPPING", "running");
-      else if (msg.state === "failed") { setBadge("FAIL", "fail"); setRunning(false); }
+    case "evt.state": {
+      // domain.ipc.EngineState: idle | preparing | running | stopping | finished | failed
+      const st = String(msg.state || "").toLowerCase();
+      if (st === "running") { setRunning(true); setBadge("RUNNING", "running"); }
+      else if (st === "preparing") { setRunning(true); setBadge("STARTING", "running"); }
+      else if (st === "stopping") setBadge("STOPPING", "running");
+      else if (st === "failed") { setBadge("FAIL", "fail"); setRunning(false); }
+      else if (st === "idle" || st === "finished") {
+        if (!state.running) setBadge(state.lastVerdict || "IDLE", badgeKind(state.lastVerdict));
+      }
       break;
+    }
     case "evt.snapshot":
       renderMetrics(msg.metrics || msg);
       break;
@@ -278,14 +285,20 @@ function handleEvent(msg) {
       setRunning(false);
       const rep = msg.report || {};
       const m = rep.metrics || {};
-      const verdict = m.verdict || (msg.reason === "stopped" ? "STOPPED" : "IDLE");
-      setBadge(verdict, verdict === "PASS" ? "pass" : verdict === "FAIL" ? "fail" : "idle");
+      // domain.ipc.FinishReason: completed | stopped | error | shutdown
+      const reason = String(msg.reason || "").toLowerCase();
+      let verdict = m.verdict || "";           // MetricsSnapshot.verdict: PASS|FAIL|RUNNING
+      if (!verdict || verdict === "RUNNING") {
+        verdict = reason === "stopped" || reason === "shutdown" ? "STOPPED" : "IDLE";
+      }
+      state.lastVerdict = verdict;
+      setBadge(verdict, badgeKind(verdict));
       const runId = (rep.meta && rep.meta.run_id) || msg.run_id || state.lastRunId;
       if (runId) {
         state.lastRunId = runId;
         $("dl-json").href = `/api/export/${encodeURIComponent(runId)}?format=json`;
-        $("dl-csv").href = `/api/export/${encodeURIComponent(runId)}?format=cvs`.replace("cvs", "csv");
-        $("run-info").textContent = `run: ${runId} · reason: ${msg.reason || "-"}`;
+        $("dl-csv").href = `/api/export/${encodeURIComponent(runId)}?format=csv`;
+        $("run-info").textContent = `run: ${runId} · reason: ${reason || "-"}`;
       }
       if (m.errors) renderErrors(m.errors);
       break;
@@ -316,6 +329,16 @@ function setBadge(text, kind) {
   const b = $("verdict-badge");
   b.textContent = text;
   b.className = `badge badge-${kind}`;
+}
+
+/* PASS/FAIL/RUNNING -> CSS-модификатор бейджа (см. static/style.css) */
+function badgeKind(verdict) {
+  switch (String(verdict || "").toUpperCase()) {
+    case "PASS": return "pass";
+    case "FAIL": return "fail";
+    case "RUNNING": case "STOPPED": return "running";
+    default: return "idle";
+  }
 }
 
 function renderMetrics(m) {

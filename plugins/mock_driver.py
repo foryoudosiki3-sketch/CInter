@@ -5,12 +5,26 @@ plugins/mock_driver.py — виртуальный драйвер для отла
 приёмки №4): задержка latency_ms, вероятность потери drop_rate и искажение
 байтов corrupt_rate. Ответы отдаются из внутреннего loopback-буфера с
 задержкой, поэтому движок корректно считает RTT (~2*latency_ms).
+
+Дисциплина mock-канала (важно для честного RTT в LOOPBACK):
+  * ``_send()`` засчитывает дефекты и помещает кадр в «линию передачи»,
+    затем коротко уступает цикл (sleep(0)) — этого достаточно, чтобы
+    движок успел зарегистрировать sent_at(seq) ДО того, как ответ станет
+    доступен в RX-очереди. Если вместо уступа спать полную latency_ms,
+    TX-цикл растягивается, ответ arrives раньше регистрации seq и все
+    RTT-выборки теряются (rtt_avg = None при rx_packets == tx_packets).
+  * реальная задержка propagation добавляется к моменту ready_ts кадра;
+    ``_receive()`` выдаёт кадр только когда ready_ts наступил, поэтому
+    измеренный движком RTT ≈ 2*latency_ms + jitter;
+  * ``_receive()`` при пустой/неготовой очереди честно ждёт до timeout
+    (wait_for), а не возвращает b"" мгновенно.
 """
 
 from __future__ import annotations
 
 import asyncio
 import random
+import time
 from typing import Any, ClassVar, Final
 
 from pydantic import Field
@@ -100,7 +114,7 @@ class MockDriver(BaseInterfaceDriver[MockConfig]):
 
     def __init__(self, config: MockConfig) -> None:
         super().__init__(config)
-        self._rx: asyncio.Queue[bytes] = asyncio.Queue()
+        self._rx: asyncio.Queue[tuple[float, bytes]] = asyncio.Queue()
         self._rng = random.Random()
         self._sent_frames = 0
         self._dropped = 0
@@ -158,27 +172,35 @@ class MockDriver(BaseInterfaceDriver[MockConfig]):
             frame[idx] ^= 1 << self._rng.randrange(8)
             self._corrupted += 1
 
+        # Задержка propagation учитывается меткой ready_ts, а НЕ сном здесь:
+        # send() обязан вернуться немедленно (после yield control loop),
+        # иначе движок зарегистрирует sent_at(seq) позже прибытия ответа.
         delay = cfg.latency_ms / 1000.0
         if cfg.latency_jitter_ms > 0.0:
             delay += self._rng.uniform(-cfg.latency_jitter_ms, cfg.latency_jitter_ms) / 1000.0
-        delay = max(delay, 0.0)
-        self._rx.put_nowait(bytes(frame))
-        if delay > 0.0:
-            await asyncio.sleep(delay)
-        else:
-            await asyncio.sleep(0)
+        ready_ts = time.monotonic() + max(delay, 0.0)
+        self._rx.put_nowait((ready_ts, bytes(frame)))
+        await asyncio.sleep(0)  # отдаём цикл: pending[seq] успеет заполниться
         return len(payload)
 
     async def _receive(self, timeout: float) -> bytes:
-        if timeout <= 0.0:
-            try:
-                return self._rx.get_nowait()
-            except asyncio.QueueEmpty:
+        """Выдаёт только «дошедшие» кадры; ожидание — строго до timeout."""
+        deadline = time.monotonic() + max(timeout, 0.0)
+        while True:
+            wait_s = deadline - time.monotonic()
+            if wait_s <= 0.0:
                 return b""
-        try:
-            return await asyncio.wait_for(self._rx.get(), timeout)
-        except TimeoutError:
-            return b""
+            try:
+                ready_ts, frame = await asyncio.wait_for(self._rx.get(), wait_s)
+            except TimeoutError:
+                return b""
+            remaining = ready_ts - time.monotonic()
+            if remaining <= 0.0:
+                return frame
+            # Кадр ещё «в линии»: ждём остаток задержки, затем возвращаем.
+            # Очередь на время ожидания временно освобождается (FIFO сохраняется).
+            await asyncio.sleep(remaining)
+            return frame
 
     async def purge(self) -> None:
         self._drain_rx()

@@ -224,6 +224,34 @@ def test_ws_stream_delivers_events(client: TestClient) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Статика: главная страница и ассеты автономного веб-интерфейса
+# --------------------------------------------------------------------------- #
+def test_index_page_served(client: TestClient) -> None:
+    resp = client.get("/")
+    assert resp.status_code == 200, resp.status_code
+    assert "text/html" in resp.headers["content-type"]
+    body = resp.text
+    # разметка static/index.html
+    assert "<!DOCTYPE html>" in body
+    assert "Wired Interface Tester" in body
+    assert 'id="plugin-select"' in body
+
+
+def test_static_assets_served(client: TestClient) -> None:
+    css = client.get("/static/style.css")
+    assert css.status_code == 200, css.status_code
+    assert "text/css" in css.headers["content-type"]
+    assert len(css.text.strip()) > 0
+
+    js = client.get("/static/app.js")
+    assert js.status_code == 200, js.status_code
+    assert len(js.text.strip()) > 0
+    # app.js должен обращаться к контрактам API/WS
+    assert "/api/plugins" in js.text
+    assert "/ws/telemetry" in js.text
+
+
+# --------------------------------------------------------------------------- #
 # Сериализация IPC (исправление замечания review)
 # --------------------------------------------------------------------------- #
 def test_ipc_to_dict_serialization() -> None:
