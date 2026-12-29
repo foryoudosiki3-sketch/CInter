@@ -23,7 +23,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from queue import Empty
-from typing import Any, Final
+from typing import Any, Callable, Final
 
 from domain.ipc import EVT_SNAPSHOT, EvtSnapshot, Message, TelemetryQueue, to_dict
 
@@ -85,9 +85,11 @@ class TelemetryBroadcaster:
         *,
         rate_hz: float = 4.0,
         drain_timeout: float = 0.1,
+        on_message: Callable[[Message], None] | None = None,
     ) -> None:
         self._tlm_q = tlm_q
         self._loop = loop
+        self._on_message = on_message
         self._min_interval = 1.0 / max(min(rate_hz, 10.0), 0.5)
         self._drain_timeout = drain_timeout
         self._subs: list[WiredSubscription] = []
@@ -164,8 +166,16 @@ class TelemetryBroadcaster:
             except TypeError:  # pragma: no cover - защита от мусора в очереди
                 _LOG.warning("неизвестный объект в tlm_q: %r", type(msg))
                 continue
+            cb = self._on_message
+
+            def _deliver(payload: dict[str, Any] = payload, msg: Message = msg) -> None:
+                if cb is not None:
+                    with contextlib.suppress(Exception):
+                        cb(msg)  # контроллер: evt.ready/state/finished
+                self._publish(payload)  # подписки WS
+
             with contextlib.suppress(RuntimeError):  # loop уже закрыт при выходе
-                self._loop.call_soon_threadsafe(self._publish, payload)
+                self._loop.call_soon_threadsafe(_deliver)
 
     def _publish(self, payload: dict[str, Any]) -> None:
         for sub in tuple(self._subs):
