@@ -4,9 +4,10 @@ api/controller.py — жизненный цикл engine-процесса (spawn
 Обязанности (ТЗ, п.3):
   * запуск domain/engine.py в отдельном процессе spawn с двумя
     multiprocessing.Queue (cmd_q -> engine, tlm_q <- engine);
+  * команды транслируются в cmd_q ТИПИЗИРОВАННЫМИ DTO IPC v1
+    (CmdStart/CmdStop/CmdReset/CmdShutdown/CmdPing через stamp());
   * валидация PROTO_VERSION по evt.ready (E_PROTO / E_TIMEOUT);
-  * трансляция REST-команд в cmd_q (start/stop/reset/ping);
-  * watchdog: нет телеметрии > 3 с в состоянии RUNNING -> cmd.ping;
+  * watchdog: нет телеметрии > 3 с в состоянии RUNNING -> CmdPing;
     ping не помог (зависание) -> принудительный перезапуск движка с
     экспоненциальным backoff (1с, 2с, 4с ... до max_restarts);
   * evt.finished.report сохраняется через ReportExporter (JSON/CSV экспорт).
@@ -37,7 +38,14 @@ from domain.ipc import (
     EVT_STATE,
     Message,
     PROTO_VERSION,
+    CmdPing,
+    CmdReset,
+    CmdShutdown,
+    CmdStart,
+    CmdStop,
+    EngineState,
     TestSpecDTO,
+    stamp,
 )
 from infrastructure.broadcaster import TelemetryBroadcaster
 from infrastructure.exporter import ReportExporter
@@ -100,9 +108,10 @@ class EngineController:
         self._broadcaster: TelemetryBroadcaster | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
-        self._last_spec: TestSpecDTO | None = None
+        self._last_start: CmdStart | None = None
         self._stopping_requested = False
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._msg_id: int = 0
 
     # ------------------------- свойства ------------------------- #
     @property
@@ -139,18 +148,36 @@ class EngineController:
         }
 
     # ------------------------- жизненный цикл ------------------------- #
-    async def start(self, spec: TestSpecDTO) -> dict[str, Any]:
+    async def start(
+        self,
+        *,
+        plugin_id: str,
+        config: dict[str, Any],
+        test: TestSpecDTO,
+        criteria: dict[str, Any] | None = None,
+        telemetry_hz: float = 4.0,
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
         """Запуск (или перезапуск) движка и прогона по спецификации."""
         async with self._lock:
             self._loop = asyncio.get_running_loop()
             await self._terminate_locked(timeout=3.0)
             self._spawn_engine()
-            self._last_spec = spec
+
+            cmd = CmdStart(
+                run_id=run_id or self.new_run_id(),
+                plugin_id=plugin_id,
+                config=dict(config),
+                test=test,
+                criteria=dict(criteria or {}),
+                telemetry_hz=max(min(telemetry_hz, 10.0), 0.5),
+            )
+            self._last_start = cmd
             self._stopping_requested = False
             self.state = ControllerState(
                 phase="STARTING",
-                plugin_id=spec.plugin_id,
-                run_id=spec.run_id,
+                plugin_id=plugin_id,
+                run_id=cmd.run_id,
                 last_report_run_id=self.state.last_report_run_id,
                 restarts=self.state.restarts,
             )
@@ -160,12 +187,12 @@ class EngineController:
                 await self._terminate_locked(timeout=2.0)
                 self.state.phase = "CRASHED"
                 raise
-            self._send({"type": "start", "spec": spec.model_dump(mode="json")})
+            self._send(cmd)
             self.state.phase = "RUNNING"
             self.state.started_at = time.monotonic()
             self._watchdog_start()
-            _LOG.info("прогон %s запущен (%s)", spec.run_id, spec.plugin_id)
-            return {"run_id": spec.run_id, "state": self.state.phase}
+            _LOG.info("прогон %s запущен (%s)", cmd.run_id, plugin_id)
+            return {"run_id": cmd.run_id, "state": self.state.phase}
 
     def _spawn_engine(self) -> None:
         self._close_channels()
@@ -194,42 +221,53 @@ class EngineController:
                     raise EngineError("E_ENGINE_EXIT", "движок завершился до evt.ready")
                 continue
             self._dispatch(msg)
-            if msg.type == EVT_READY:
-                info: dict[str, Any] = msg.payload.to_dict()
-                if info.get("proto_version") != PROTO_VERSION:
+            if msg.kind == EVT_READY:
+                if msg.proto_version != PROTO_VERSION:
                     raise EngineError(
                         "E_PROTO",
-                        f"несовместимый протокол: engine={info.get('proto_version')}, "
+                        f"несовместимый протокол: engine={msg.proto_version}, "
                         f"controller={PROTO_VERSION}",
                     )
                 self.state.ready = True
-                self.state.ready_info = info
+                self.state.ready_info = {
+                    "pid": msg.pid,
+                    "python": msg.python,
+                    "plugins": list(msg.plugins),
+                    "proto_version": msg.proto_version,
+                }
                 return
         raise EngineError("E_TIMEOUT", "evt.ready не получен за отведённое время")
 
     async def stop(self) -> dict[str, Any]:
+        """Мягкая остановка текущего прогона (drain -> evt.finished)."""
         async with self._lock:
             if not self.is_running:
                 return {"state": self.state.phase, "detail": "движок не запущен"}
             self._stopping_requested = True
             self.state.phase = "STOPPING"
-            self._send({"type": "stop"})
+            self._send(CmdStop(run_id=self.state.run_id))
             return {"state": self.state.phase}
 
     async def reset(self) -> dict[str, Any]:
         """Полный сброс: остановить движок, очистить состояние (отчёты живут)."""
         async with self._lock:
             self._stopping_requested = True
+            if self.is_running:
+                with contextlib.suppress(EngineError):
+                    self._send(CmdReset())
             await self._terminate_locked(timeout=3.0)
             self._watchdog_stop()
             self.state = ControllerState(last_report_run_id=self.state.last_report_run_id)
-            self._last_spec = None
+            self._last_start = None
             _LOG.info("сброс выполнен")
             return {"state": self.state.phase}
 
     async def shutdown(self) -> None:
         async with self._lock:
             self._stopping_requested = True
+            if self.is_running:
+                with contextlib.suppress(EngineError):
+                    self._send(CmdShutdown(reason="controller shutdown"))
             self._watchdog_stop()
             await self._terminate_locked(timeout=3.0)
 
@@ -256,14 +294,15 @@ class EngineController:
                 setattr(self, attr, None)
 
     # ------------------------- команды ------------------------- #
-    def _send(self, payload: dict[str, Any]) -> None:
+    def _send(self, cmd: Any) -> None:
         if self._cmd_q is None:
             raise EngineError("E_NOT_RUNNING", "канал команд закрыт")
-        self._cmd_q.put(payload)
+        self._msg_id += 1
+        self._cmd_q.put(stamp(cmd, self._msg_id))
 
     def ping_now(self) -> None:
         if self.is_running:
-            self._send({"type": "ping"})
+            self._send(CmdPing(nonce=int(time.time_ns())))
 
     # ------------------------- watchdog ------------------------- #
     def _watchdog_start(self) -> None:
@@ -299,7 +338,7 @@ class EngineController:
                         _LOG.warning(
                             "watchdog: телеметрия молчит %.1f с, шлю cmd.ping", age
                         )
-                        self._send({"type": "ping"})
+                        self._send(CmdPing(nonce=int(time.time_ns())))
                         ping_sent_at = time.monotonic()
                     elif time.monotonic() - ping_sent_at > self._ping_grace:
                         await self._handle_crash(
@@ -324,13 +363,20 @@ class EngineController:
             return
         self.state.restarts += 1
         backoff = min(self._backoff_base * (2 ** (self.state.restarts - 1)), 30.0)
-        spec = self._last_spec
+        last = self._last_start
         await self._terminate_locked(timeout=2.0)
         self.state.phase = "IDLE"
-        if spec is not None and not self._stopping_requested:
+        if last is not None and not self._stopping_requested:
             await asyncio.sleep(backoff)
             try:
-                await self.start(spec)
+                await self.start(
+                    plugin_id=last.plugin_id,
+                    config=last.config,
+                    test=last.test,
+                    criteria=last.criteria,
+                    telemetry_hz=last.telemetry_hz,
+                    run_id=last.run_id,
+                )
             except EngineError as exc:
                 self.state.phase = "CRASHED"
                 self.state.error = str(exc)
@@ -346,21 +392,25 @@ class EngineController:
             return None
 
     def _dispatch(self, msg: Message) -> None:
-        match msg.type:
-            case EVT_READY:
+        match msg:
+            case _ if msg.kind == EVT_READY:
                 self.state.ready = True
-            case EVT_STATE:
-                value = getattr(msg.payload, "state", None)
-                if value == "running":
+            case _ if msg.kind == EVT_STATE:
+                value = str(msg.state)
+                if value == EngineState.RUNNING:
                     self.state.phase = "RUNNING"
-                elif value == "stopping":
+                elif value == EngineState.STOPPING:
                     self.state.phase = "STOPPING"
-                elif value == "idle":
+                elif value in (EngineState.IDLE, EngineState.FINISHED):
                     self.state.phase = "IDLE"
-            case EVT_FINISHED:
-                report: dict[str, Any] = msg.payload.report or {}
-                run_id = str(report.get("meta", {}).get("run_id") or msg.run_id or "unknown")
-                verdict = str((report.get("metrics") or {}).get("verdict"))
+            case _ if msg.kind == EVT_FINISHED:
+                # EvtFinished (IPC v1): reason: FinishReason, report: dict
+                # report = {"metrics": MetricsSnapshot.to_dict(), "meta": {...}}
+                report: dict[str, Any] = msg.report or {}
+                meta = report.get("meta") or {}
+                metrics = report.get("metrics") or {}
+                run_id = str(meta.get("run_id") or msg.run_id or "unknown")
+                verdict = str(metrics.get("verdict") or "")
                 try:
                     self._exporter.save(run_id, report)
                     self.state.last_report_run_id = run_id
@@ -369,30 +419,32 @@ class EngineController:
                 self.state.last_verdict = verdict
                 self.state.phase = "IDLE"
                 self._stopping_requested = False
-                _LOG.info("прогон %s завершён: %s", run_id, verdict)
-            case EVT_ERROR:
-                code = getattr(msg.payload, "code", "?")
-                detail = getattr(msg.payload, "detail", "")
-                self.state.error = f"{code}: {detail}"
-                _LOG.error("событие ошибки от движка: %s %s", code, detail)
-            case EVT_SNAPSHOT:
+                _LOG.info(
+                    "прогон %s завершён: verdict=%s reason=%s",
+                    run_id, verdict, msg.reason,
+                )
+            case _ if msg.kind == EVT_ERROR:
+                # EvtError (IPC v1): code: ErrorCode, message: str, fatal: bool
+                self.state.error = f"{msg.code}: {msg.message}"
+                _LOG.error("событие ошибки от движка: %s %s", msg.code, msg.message)
+            case _ if msg.kind == EVT_SNAPSHOT:
                 pass
-            case EVT_BYE:
+            case _ if msg.kind == EVT_BYE:
                 _LOG.info("движок корректно завершился (evt.bye)")
 
     # ------------------------- хелперы ------------------------- #
     @staticmethod
     def new_run_id() -> str:
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        return f"{stamp}-{uuid.uuid4().hex[:8]}"
+        stamp_ = time.strftime("%Y%m%d-%H%M%S")
+        return f"{stamp_}-{uuid.uuid4().hex[:8]}"
 
 
 def _engine_entrypoint(cmd_q: Any, tlm_q: Any) -> None:
-    """Точка входа spawn-процесса: логгирование + event loop domain.engine.main."""
+    """Точка входа spawn-процесса: логгирование + domain.engine.run_engine_process."""
     logging.basicConfig(
         level=logging.INFO,
         format=f"%(asctime)s [engine:{os.getpid()}] %(levelname)s %(name)s: %(message)s",
     )
-    from domain.engine import main as engine_main
+    from domain.engine import run_engine_process
 
-    engine_main(cmd_q, tlm_q)
+    run_engine_process(cmd_q, tlm_q)

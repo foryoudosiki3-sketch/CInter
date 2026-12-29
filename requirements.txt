@@ -1,0 +1,9 @@
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.7,<3.0
+pyserial>=3.5,<4.0
+python-can>=4.3,<5.0
+
+# dev / tests
+pytest>=8.0
+httpx>=0.27
