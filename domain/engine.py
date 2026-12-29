@@ -199,7 +199,8 @@ class _Engine:
         """Терминальные события не имеют права быть вытесненными."""
         msg = self._next(evt)
         try:
-            self._tlm_q.put(msg, timeout=5.0)
+            # multiprocessing.Queue.put(obj, block=True, timeout=None)
+            self._tlm_q.put(msg, block=True, timeout=5.0)
         except Full:
             with contextlib.suppress(Empty):
                 self._tlm_q.get_nowait()

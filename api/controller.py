@@ -187,6 +187,14 @@ class EngineController:
                 await self._terminate_locked(timeout=2.0)
                 self.state.phase = "CRASHED"
                 raise
+            if self.state.ready_info.get("plugins") and plugin_id not in self.state.ready_info["plugins"]:
+                # fail-fast: движок не знает такого плагина, гонять процесс бессмысленно
+                await self._terminate_locked(timeout=2.0)
+                raise EngineError(
+                    "E_UNKNOWN_PLUGIN",
+                    f"плагин {plugin_id!r} не найден; доступны: "
+                    f"{', '.join(self.state.ready_info['plugins'])}",
+                )
             self._send(cmd)
             self.state.phase = "RUNNING"
             self.state.started_at = time.monotonic()
@@ -200,7 +208,8 @@ class EngineController:
         self._tlm_q = _CTX.Queue()
         assert self._loop is not None
         self._broadcaster = TelemetryBroadcaster(
-            self._tlm_q, self._loop, rate_hz=self._rate_hz
+            self._tlm_q, self._loop, rate_hz=self._rate_hz,
+            on_message=self.on_tlm_message,
         )
         self._broadcaster.start()
         self._proc = _CTX.Process(
@@ -213,30 +222,23 @@ class EngineController:
         _LOG.info("engine-процесс поднят, pid=%s", self._proc.pid)
 
     async def _wait_ready(self) -> None:
+        # tlm_q имеет ЕДИНСТВЕННОГО потребителя — дрипер broadcaster'а
+        # (см. infrastructure.broadcaster). Самостоятельно читать очередь
+        # здесь нельзя: mp.Queue не поддерживает конкурентных читателей.
+        # Поэтому ждём флаг готовности, который _dispatch выставляет на evt.ready,
+        # а «мёртвый движок» детектируется по отсутствию процесса.
+        assert self._broadcaster is not None
         deadline = time.monotonic() + self._ready_timeout
         while time.monotonic() < deadline:
-            msg = await asyncio.to_thread(self._next_message, 0.2)
-            if msg is None:
-                if self._proc is not None and not self._proc.is_alive():
-                    raise EngineError("E_ENGINE_EXIT", "движок завершился до evt.ready")
-                continue
-            self._dispatch(msg)
-            if msg.kind == EVT_READY:
-                if msg.proto_version != PROTO_VERSION:
-                    raise EngineError(
-                        "E_PROTO",
-                        f"несовместимый протокол: engine={msg.proto_version}, "
-                        f"controller={PROTO_VERSION}",
-                    )
-                self.state.ready = True
-                self.state.ready_info = {
-                    "pid": msg.pid,
-                    "python": msg.python,
-                    "plugins": list(msg.plugins),
-                    "proto_version": msg.proto_version,
-                }
-                return
-        raise EngineError("E_TIMEOUT", "evt.ready не получен за отведённое время")
+            if self.state.ready:
+                break
+            if self._proc is not None and not self._proc.is_alive():
+                raise EngineError("E_ENGINE_EXIT", "движок завершился до evt.ready")
+            await asyncio.sleep(0.05)
+        else:
+            raise EngineError("E_TIMEOUT", "evt.ready не получен за отведённое время")
+        if self.state.error and self.state.error.startswith("E_PROTO"):
+            raise EngineError("E_PROTO", self.state.error)
 
     async def stop(self) -> dict[str, Any]:
         """Мягкая остановка текущего прогона (drain -> evt.finished)."""
@@ -391,10 +393,27 @@ class EngineController:
         except Exception:  # queue.Empty / закрытая очередь
             return None
 
+    def on_tlm_message(self, msg: Message) -> None:
+        """Колбэк broadcaster'а (вызывается в event loop родителя)."""
+        self._dispatch(msg)
+
     def _dispatch(self, msg: Message) -> None:
         match msg:
             case _ if msg.kind == EVT_READY:
                 self.state.ready = True
+                self.state.ready_info = {
+                    "pid": msg.pid,
+                    "python": msg.python,
+                    "plugins": list(msg.plugins),
+                    "proto_version": msg.proto_version,
+                }
+                # синхронная проверка версии протокола (ТЗ: валидация по evt.ready)
+                if msg.proto_version != PROTO_VERSION:
+                    self.state.error = (
+                        f"E_PROTO: несовместимый протокол engine={msg.proto_version}, "
+                        f"controller={PROTO_VERSION}"
+                    )
+                    _LOG.error("%s", self.state.error)
             case _ if msg.kind == EVT_STATE:
                 value = str(msg.state)
                 if value == EngineState.RUNNING:
